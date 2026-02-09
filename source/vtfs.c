@@ -1,4 +1,3 @@
-
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/printk.h>
@@ -9,7 +8,8 @@
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include "http.h"
-#define MODULE_NAME "vtfs"
+
+#define VTFS_TOKEN "vtffs"
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("secs-dev");
@@ -82,6 +82,77 @@ struct file_system_type vtfs_fs_type = {
     .kill_sb = vtfs_kill_sb,
 };
 
+static void itostr(char* buf, size_t size, long val) {
+    if (!buf || size == 0)
+        return;
+
+    char tmp[32];
+    int i = 0;
+    int is_negative = 0;
+
+    if (val < 0) {
+        is_negative = 1;
+        val = -val;
+    }
+
+    do {
+        tmp[i++] = '0' + (val % 10);
+        val /= 10;
+    } while (val > 0 && i < (int)sizeof(tmp));
+
+    if (is_negative)
+        tmp[i++] = '-';
+
+    int j = 0;
+    while (i > 0 && j < (int)(size - 1)) {
+        buf[j++] = tmp[--i];
+    }
+    buf[j] = '\0';
+}
+
+static int b64encode(const char* in, size_t inlen, char* out, size_t outlen) {
+    static const char b64_table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static const char b64_pad = '=';
+    
+    size_t i = 0, j = 0;
+    unsigned char a3[3];
+    unsigned char a4[4];
+
+    while (i < inlen) {
+        size_t k;
+        for (k = 0; k < 3; k++) {
+            if (i < inlen)
+                a3[k] = in[i++];
+            else
+                a3[k] = 0;
+        }
+
+        a4[0] = (a3[0] & 0xfc) >> 2;
+        a4[1] = ((a3[0] & 0x03) << 4) | ((a3[1] & 0xf0) >> 4);
+        a4[2] = ((a3[1] & 0x0f) << 2) | ((a3[2] & 0xc0) >> 6);
+        a4[3] = a3[2] & 0x3f;
+
+        int pad = (i > inlen) ? (3 - (inlen % 3)) : 0;
+
+        int l;
+        for (l = 0; l < 4 - pad; l++) {
+            if (j >= outlen)
+                return -ENOSPC;
+            out[j++] = b64_table[a4[l]];
+        }
+        for (; l < 4; l++) {
+            if (j >= outlen)
+                return -ENOSPC;
+            out[j++] = b64_pad;
+        }
+    }
+
+    if (j >= outlen)
+        return -ENOSPC;
+    out[j] = '\0';
+    return j;
+}
+
 ssize_t vtfs_read(struct file *filp, char __user *buffer, size_t length, loff_t *offset) {
     struct inode *inode = filp->f_inode;
     struct vtfs_file_info *file_info = find_file_info(inode->i_ino);
@@ -109,10 +180,29 @@ ssize_t vtfs_read(struct file *filp, char __user *buffer, size_t length, loff_t 
     ret = length;
     
     mutex_unlock(&file_info->lock);
+    
     int64_t ret_http;
     char response[512];
-
-    ret_http = vtfs_http_call("my_token", "read", response, sizeof(response), 4,"token", "my_token", "parent_ino", "%d", file_info->parent_ino, "name", file_info->name);
+    char ino_str[32], off_str[32], len_str[32];
+    
+    itostr(ino_str, sizeof(ino_str), inode->i_ino);
+    itostr(off_str, sizeof(off_str), *offset);
+    itostr(len_str, sizeof(len_str), length);
+    
+    ret_http = vtfs_http_call(
+        VTFS_TOKEN,
+        "read",
+        response,
+        sizeof(response),
+        3,
+        "ino",
+        ino_str,
+        "offset",
+        off_str,
+        "length",
+        len_str
+    );
+    
     if (ret_http < 0) {
         printk(KERN_ERR "HTTP read failed: %lld\n", ret_http);
     } else {
@@ -192,10 +282,35 @@ ssize_t vtfs_write(struct file *filp, const char __user *buffer, size_t length, 
     inode_set_mtime_to_ts(inode, now);
     
     mutex_unlock(&file_info->lock);
+    
     int64_t ret_http;
     char response[512];
-
-    ret_http = vtfs_http_call("my_token", "write", response, sizeof(response), 6, "token", "my_token", "parent_ino", "%d", file_info->parent_ino, "name", file_info->name, "data", file_info->content.data);
+    char ino_str[32], off_str[32], data_b64[8192];
+    
+    itostr(ino_str, sizeof(ino_str), inode->i_ino);
+    itostr(off_str, sizeof(off_str), *offset);
+    
+    int b64len = b64encode(file_info->content.data, file_info->content.size, 
+                          data_b64, sizeof(data_b64));
+    if (b64len < 0) {
+        printk(KERN_ERR "Base64 encoding failed\n");
+        return ret;
+    }
+    
+    ret_http = vtfs_http_call(
+        VTFS_TOKEN,
+        "write",
+        response,
+        sizeof(response),
+        3,
+        "ino",
+        ino_str,
+        "offset",
+        off_str,
+        "data",
+        data_b64
+    );
+    
     if (ret_http < 0) {
         printk(KERN_ERR "HTTP write failed: %lld\n", ret_http);
     } else {
@@ -322,8 +437,6 @@ int vtfs_iterate(struct file *filp, struct dir_context *ctx) {
     return 0;
 }
 
-
-
 int vtfs_fill_super(struct super_block *sb, void *data, int silent) {
     struct inode* inode = vtfs_get_inode(sb, NULL, S_IFDIR | S_IRWXU | S_IRWXG | S_IRWXO, 100);
     if (inode == NULL) {
@@ -389,8 +502,24 @@ int vtfs_create(struct mnt_idmap *idmap, struct inode *parent_inode,
 
     int64_t ret_http;
     char response[512];
-
-    ret_http = vtfs_http_call("my_token", "create", response, sizeof(response), 4, "token", "my_token", "parent_ino", "%d", new_file_info->parent_ino, "name", new_file_info->name, "data", "");
+    char parent_ino_str[32], mode_str[32];
+    
+    itostr(parent_ino_str, sizeof(parent_ino_str), parent_inode->i_ino);
+    itostr(mode_str, sizeof(mode_str), mode);
+    
+    ret_http = vtfs_http_call(
+        VTFS_TOKEN,
+        "create",
+        response,
+        sizeof(response),
+        3,
+        "parent_ino",
+        parent_ino_str,
+        "name",
+        child_dentry->d_name.name,
+        "mode",
+        mode_str
+    );
 
     if (ret_http < 0) {
         printk(KERN_ERR "HTTP create failed: %lld\n", ret_http);
@@ -399,7 +528,6 @@ int vtfs_create(struct mnt_idmap *idmap, struct inode *parent_inode,
     }
     return 0;
 }
-
 
 int vtfs_unlink(struct inode *parent_inode, struct dentry *child_dentry) {
     const char *name = child_dentry->d_name.name;
@@ -415,10 +543,26 @@ int vtfs_unlink(struct inode *parent_inode, struct dentry *child_dentry) {
             break;
         }
     }
+    
     int64_t ret_http;
     char response[256];
-
-    ret_http = vtfs_http_call("my_token", "unlink", response, sizeof(response), 4, "token", "my_token", "parent_ino", "%d", parent_inode->i_ino, "name", child_dentry->d_name.name);
+    char ino_str[32];
+    
+    if (child_dentry->d_inode) {
+        itostr(ino_str, sizeof(ino_str), child_dentry->d_inode->i_ino);
+        ret_http = vtfs_http_call(
+            VTFS_TOKEN,
+            "unlink",
+            response,
+            sizeof(response),
+            1,
+            "ino",
+            ino_str
+        );
+    } else {
+        ret_http = -ENOENT;
+    }
+    
     if (ret_http < 0) {
         printk(KERN_ERR "HTTP unlink failed: %lld\n", ret_http);
     } else {
@@ -469,10 +613,28 @@ int vtfs_mkdir(struct mnt_idmap *idmap, struct inode *parent_inode,
     d_add(child_dentry, inode);
     
     mutex_unlock(&vtfs_files_lock);
+    
     int64_t ret_http;
     char response[256];
-
-    ret_http = vtfs_http_call("my_token", "mkdir", response, sizeof(response), 4, "token", "my_token", "parent_ino", "%d", parent_inode->i_ino, "name", child_dentry->d_name.name);
+    char parent_ino_str[32], mode_str[32];
+    
+    itostr(parent_ino_str, sizeof(parent_ino_str), parent_inode->i_ino);
+    itostr(mode_str, sizeof(mode_str), mode);
+    
+    ret_http = vtfs_http_call(
+        VTFS_TOKEN,
+        "mkdir",
+        response,
+        sizeof(response),
+        3,
+        "parent_ino",
+        parent_ino_str,
+        "name",
+        child_dentry->d_name.name,
+        "mode",
+        mode_str
+    );
+    
     if (ret_http < 0) {
         printk(KERN_ERR "HTTP mkdir failed: %lld\n", ret_http);
     } else {
@@ -549,20 +711,13 @@ int vtfs_link(struct dentry *old_dentry, struct inode *parent_dir, struct dentry
     return 0;
 }
 
-
 static int __init vtfs_init(void) {
     int ret = register_filesystem(&vtfs_fs_type);
-    if (ret == 0) {
-        LOG("VTFS joined the kernel\n");
-    } else {
-        LOG("Failed to register filesystem\n");
-    }
     return ret;
 }
 
 static void __exit vtfs_exit(void) {
     unregister_filesystem(&vtfs_fs_type);
-    LOG("VTFS left the kernel\n");
 }
 
 module_init(vtfs_init);
